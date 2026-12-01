@@ -26,6 +26,8 @@ pub struct Config {
 #[derive(Clone, Deserialize, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
+    #[serde(skip)]
+    pub from_codex: bool,
     pub description: String,
     #[serde(default)]
     pub keywords: Vec<String>,
@@ -143,123 +145,129 @@ impl Config {
         if self.servers.len() > 256 {
             return Err(ConfigError::Invalid("too many servers"));
         }
-        for (id, s) in &self.servers {
-            if s.description.len() > 4096
-                || s.keywords.len() > 32
-                || s.keywords.iter().any(|k| k.len() > 128)
-            {
-                return Err(ConfigError::Invalid("server metadata exceeds limits"));
+        for (id, server) in &self.servers {
+            server.validate(id)?;
+        }
+        Ok(())
+    }
+}
+impl Server {
+    pub(crate) fn validate(&self, id: &str) -> Result<(), ConfigError> {
+        let s = self;
+        if s.description.len() > 4096
+            || s.keywords.len() > 32
+            || s.keywords.iter().any(|k| k.len() > 128)
+        {
+            return Err(ConfigError::Invalid("server metadata exceeds limits"));
+        }
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        {
+            return Err(ConfigError::Invalid(
+                "server ID must contain 1-64 ASCII letters, digits, underscores or hyphens",
+            ));
+        }
+        if s.transport == Transport::Stdio {
+            let command = s
+                .command
+                .as_ref()
+                .ok_or(ConfigError::Invalid("stdio needs a command"))?;
+            if !command.is_absolute() {
+                return Err(ConfigError::Invalid("command must be absolute"));
             }
-            if id.is_empty()
-                || id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            let resolved = std::fs::canonicalize(command).unwrap_or_else(|_| command.clone());
+            if command.file_name().is_some_and(|n| n == "mcp-gateway")
+                || resolved.file_name().is_some_and(|n| n == "mcp-gateway")
+                || std::env::current_exe().ok().as_ref() == Some(&resolved)
+            {
+                return Err(ConfigError::Invalid("gateway cannot be its own upstream"));
+            }
+            if s.url.is_some() || !s.headers.is_empty() || s.oauth.is_some() {
+                return Err(ConfigError::Invalid("HTTP fields on stdio server"));
+            }
+        } else {
+            let url = reqwest::Url::parse(
+                s.url
+                    .as_deref()
+                    .ok_or(ConfigError::Invalid("HTTP needs URL"))?,
+            )
+            .map_err(|_| ConfigError::Invalid("invalid HTTP URL"))?;
+            let loopback = url.host_str().is_some_and(|h| {
+                h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+            });
+            if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
             {
                 return Err(ConfigError::Invalid(
-                    "server ID must contain 1-64 ASCII letters, digits, underscores or hyphens",
+                    "HTTP URL requires HTTPS (or loopback HTTP), no credentials, query or fragment",
                 ));
             }
-            if s.transport == Transport::Stdio {
-                let command = s
-                    .command
-                    .as_ref()
-                    .ok_or(ConfigError::Invalid("stdio needs a command"))?;
-                if !command.is_absolute() {
-                    return Err(ConfigError::Invalid("command must be absolute"));
-                }
-                let resolved = std::fs::canonicalize(command).unwrap_or_else(|_| command.clone());
-                if command.file_name().is_some_and(|n| n == "mcp-gateway")
-                    || resolved.file_name().is_some_and(|n| n == "mcp-gateway")
-                    || std::env::current_exe().ok().as_ref() == Some(&resolved)
-                {
-                    return Err(ConfigError::Invalid("gateway cannot be its own upstream"));
-                }
-                if s.url.is_some() || !s.headers.is_empty() || s.oauth.is_some() {
-                    return Err(ConfigError::Invalid("HTTP fields on stdio server"));
-                }
-            } else {
-                let url = reqwest::Url::parse(
-                    s.url
-                        .as_deref()
-                        .ok_or(ConfigError::Invalid("HTTP needs URL"))?,
-                )
-                .map_err(|_| ConfigError::Invalid("invalid HTTP URL"))?;
-                let loopback = url.host_str().is_some_and(|h| {
-                    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
-                });
-                if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
+            if s.command.is_some() || !s.args.is_empty() || s.cwd.is_some() || !s.env.is_empty() {
+                return Err(ConfigError::Invalid("stdio fields on HTTP server"));
+            }
+            for (name, reference) in &s.headers {
+                if s.oauth.is_some() && name.eq_ignore_ascii_case("authorization") {
                     return Err(ConfigError::Invalid(
-                        "HTTP URL requires HTTPS (or loopback HTTP), no credentials, query or fragment",
+                        "OAuth cannot be combined with authorization header",
                     ));
                 }
-                if s.command.is_some() || !s.args.is_empty() || s.cwd.is_some() || !s.env.is_empty()
+                if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                    || !env_name(reference)
+                    || [
+                        "host",
+                        "content-type",
+                        "accept",
+                        "mcp-session-id",
+                        "mcp-protocol-version",
+                        "last-event-id",
+                        "connection",
+                        "content-length",
+                        "transfer-encoding",
+                    ]
+                    .contains(&name.to_ascii_lowercase().as_str())
                 {
-                    return Err(ConfigError::Invalid("stdio fields on HTTP server"));
-                }
-                for (name, reference) in &s.headers {
-                    if s.oauth.is_some() && name.eq_ignore_ascii_case("authorization") {
-                        return Err(ConfigError::Invalid(
-                            "OAuth cannot be combined with authorization header",
-                        ));
-                    }
-                    if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
-                        || !env_name(reference)
-                        || [
-                            "host",
-                            "content-type",
-                            "accept",
-                            "mcp-session-id",
-                            "mcp-protocol-version",
-                            "last-event-id",
-                            "connection",
-                            "content-length",
-                            "transfer-encoding",
-                        ]
-                        .contains(&name.to_ascii_lowercase().as_str())
-                    {
-                        return Err(ConfigError::Invalid(
-                            "invalid or protocol-reserved HTTP header reference",
-                        ));
-                    }
+                    return Err(ConfigError::Invalid(
+                        "invalid or protocol-reserved HTTP header reference",
+                    ));
                 }
             }
-            if s.cwd.as_ref().is_some_and(|p| !p.is_absolute()) {
-                return Err(ConfigError::Invalid("cwd must be absolute"));
+        }
+        if s.cwd.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(ConfigError::Invalid("cwd must be absolute"));
+        }
+        if !(1..=64).contains(&s.concurrency)
+            || s.queue > 256
+            || s.connect_timeout_ms == 0
+            || s.call_timeout_ms == 0
+            || s.result_limit == 0
+            || s.result_limit > 16 * 1024 * 1024
+        {
+            return Err(ConfigError::Invalid("invalid limits"));
+        }
+        for (key, reference) in &s.env {
+            if !env_name(key) || !env_name(reference) {
+                return Err(ConfigError::Invalid(
+                    "env values must name environment variables",
+                ));
             }
-            if !(1..=64).contains(&s.concurrency)
-                || s.queue > 256
-                || s.connect_timeout_ms == 0
-                || s.call_timeout_ms == 0
-                || s.result_limit == 0
-                || s.result_limit > 16 * 1024 * 1024
+        }
+        for (i, p) in s.policies.iter().enumerate() {
+            if p.name.is_empty() || p.name.contains('*') {
+                return Err(ConfigError::Invalid(
+                    "policies require exact nonempty target identities",
+                ));
+            }
+            if s.policies[..i]
+                .iter()
+                .any(|old| old.operation == p.operation && old.name == p.name)
             {
-                return Err(ConfigError::Invalid("invalid limits"));
-            }
-            for (key, reference) in &s.env {
-                if !env_name(key) || !env_name(reference) {
-                    return Err(ConfigError::Invalid(
-                        "env values must name environment variables",
-                    ));
-                }
-            }
-            for (i, p) in s.policies.iter().enumerate() {
-                if p.name.is_empty() || p.name.contains('*') {
-                    return Err(ConfigError::Invalid(
-                        "policies require exact nonempty target identities",
-                    ));
-                }
-                if s.policies[..i]
-                    .iter()
-                    .any(|old| old.operation == p.operation && old.name == p.name)
-                {
-                    return Err(ConfigError::Invalid("duplicate policy"));
-                }
+                return Err(ConfigError::Invalid("duplicate policy"));
             }
         }
         Ok(())

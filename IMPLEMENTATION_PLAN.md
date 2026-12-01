@@ -81,23 +81,23 @@ never register itself as its own upstream.
 - [x] M1 — Bootstrap package, config, offline catalog, and policy.
   Add sanitized fixtures and typed validation. Search/status start no upstreams.
   Exercise valid/invalid config, unknown targets, policy denial, and atomic reload.
-- [ ] M2 — Implement lazy stdio lifecycle and fixed tools.
+- [x] M2 — Implement lazy stdio lifecycle and fixed tools.
   Build a Rust fixture MCP exposing deterministic tools and a mutation counter.
   Exercise activation, schema narrowing, reuse, concurrency, cancellation, errors,
   process cleanup, content fidelity, and non-replay of ambiguous mutations.
-- [ ] M3 — Add Streamable HTTP and authentication.
+- [x] M3 — Add Streamable HTTP and authentication.
   Use Rust mock HTTP/OAuth servers, test env/header auth and independent OAuth login,
   expiration, logout/reauthentication, redirect handling, and credential isolation.
   Implement resource/prompt operations with explicit policy and feature checks.
   Declare unsupported server-to-client capabilities honestly.
-- [ ] M4 — Implement conservative Codex setup and rollback.
+- [x] M4 — Implement conservative Codex setup and rollback.
   Inventory effective local/plugin/host registrations. Generate a sanitized migration
   report and dry-run diff. Keep inherited sandbox/approval settings unchanged. Apply
   only proven configuration changes with backups and restricted file permissions.
   Verify actual startup counts and tool permissions, not just generated config.
   Rollback restores gateway-owned edits without overwriting subsequent user changes;
   conflicting edits produce an actionable conflict report rather than clobbering.
-- [ ] M5 — Validate and commit Codex release.
+- [x] M5 — Validate and commit Codex release.
   Complete VALIDATION.md, build release binary, add portable setup/usage documentation
   to existing docs, run checks and dependency audit, perform live acceptance, inspect
   tracked files for secrets/machine artifacts, update handoff, and commit verified work.
@@ -127,3 +127,6 @@ evidence. Include commands, observed outcomes, and reproducible failures. A clea
 checkpoint has no abandoned test servers or half-applied migrations. Source may
 be committed incrementally; the Codex release commit requires all acceptance gates.
 Do not publish, create a remote, or choose a license without resolving those choices.
+
+M4 addition: setup passes its exact Codex config path to serve. Runtime discovery
+merges compatible local registrations on each request without rewriting the source.

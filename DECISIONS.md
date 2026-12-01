@@ -89,3 +89,11 @@ approval_required is blocked. Live migration is not authorized by probe success.
 No private Codex credentials are accessed: the probe uses a new temporary home.
 
 Codex model dispatch uses a namespace for gateway tools. Controlled acceptance established per-invocation generic approval including target arguments. Continue blocking approval_required mappings because direct app-server calls can reach the gateway without that model approval. Keep native integrations enabled.
+
+## Automatic discovery of local Codex registrations
+
+Read the setup target's top-level mcp_servers on gateway requests. Import compatible
+enabled stdio and Streamable HTTP declarations into memory. Explicit gateway
+entries win name collisions. Automatic entries have no allowed actions. Keep
+native registrations intact and skip entries with unrepresented settings,
+including auth and tool restrictions. Plugin and hosted registrations stay native.

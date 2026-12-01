@@ -397,3 +397,81 @@ async fn stdio_binary_protocol_and_eof_cleanup() -> anyhow::Result<()> {
     assert!(h.events("a").contains("exit "));
     Ok(())
 }
+
+#[tokio::test]
+async fn codex_addition_is_discovered_without_restart() -> anyhow::Result<()> {
+    let mut h = Harness::new("");
+    let source = h.dir.path().join("codex.toml");
+    h.gateway = Gateway::load_with_codex(h.path.clone(), Some(source.clone()))?;
+    let registration = format!(
+        "command={}\nargs=[{}]\n",
+        json!(fixture()),
+        json!(h.dir.path().join("added"))
+    );
+    std::fs::write(
+        &source,
+        format!(
+            "[mcp_servers.added]\n{registration}[mcp_servers.disabled]\n{registration}enabled=false\n[mcp_servers.restricted]\n{registration}disabled_tools=['echo']\n"
+        ),
+    )?;
+    let result = h
+        .run("search", json!({"query":"codex"}))
+        .await?
+        .structured_content
+        .unwrap();
+    assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(result["matches"][0]["server"], "added");
+    assert_eq!(result["matches"][0]["provenance"], "codex_config");
+    assert!(
+        h.run(
+            "call",
+            json!({"server":"added","operation":"tool","name":"echo","arguments":{}})
+        )
+        .await
+        .is_err()
+    );
+    assert!(h.events("added").is_empty());
+    h.run("describe", json!({"server":"added","tool":"echo"}))
+        .await?;
+    assert!(h.events("added").contains("start"));
+    std::fs::write(source, "")?;
+    assert!(
+        h.run("describe", json!({"server":"added","tool":"echo"}))
+            .await
+            .is_err()
+    );
+    h.gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn termination_signals_close_owned_stdio_children() -> anyhow::Result<()> {
+    for signal in ["INT", "TERM"] {
+        let h = Harness::new("");
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp-gateway"));
+        command.arg("--config").arg(&h.path).arg("serve");
+        let transport = rmcp::transport::TokioChildProcess::new(command)?;
+        let pid = transport.id().unwrap();
+        let client = ClientConfig::default().serve(transport).await?;
+        client
+            .call_tool_once(
+                CallToolRequestParams::new("describe").with_arguments(
+                    json!({"server":"a","tool":"echo"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await?;
+        assert!(
+            tokio::process::Command::new("kill")
+                .args(["--signal", signal, &pid.to_string()])
+                .status()
+                .await?
+                .success()
+        );
+        tokio::time::timeout(Duration::from_secs(10), client.waiting()).await??;
+        assert!(h.events("a").contains("exit "));
+    }
+    Ok(())
+}

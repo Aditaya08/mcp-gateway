@@ -2,7 +2,11 @@
 
 ## Current state
 
-The Rust gateway implements lazy stdio and Streamable HTTP, resource reads, prompt gets, independent OAuth login/logout, target policy, config reload, and backup-backed Codex registration. Controlled Codex 0.172.0 dispatch verified same-thread activation and the native prompt on gateway calls. See VALIDATION.md for limits and measurements. No live integration has been migrated.
+Linux Codex 0.172.0 passed controlled release acceptance, including automatic discovery
+after `codex mcp add`, independent concurrent sessions, authenticated HTTP,
+resource/prompt results, approval/denial, shutdown, rollback and restored native use.
+The installation walkthrough is in PRD.md. The performance comparison and test
+boundaries are in VALIDATION.md. No live user configuration was migrated.
 
 ## User intent and fixed choices
 
@@ -18,7 +22,11 @@ The Rust gateway implements lazy stdio and Streamable HTTP, resource reads, prom
 
 ## Next action
 
-Finish the full live Codex matrix, including multiple servers, adding a server mid-thread, HTTP in Codex, shutdown and native rollback. Compare against native Codex lazy startup before claiming a performance benefit. Only then make the Codex release commit and proceed to later adapters. Reliable context telemetry unavailable. No live backup or migration in progress.
+Future adapter work starts with an isolated OpenCode feasibility milestone. Inspect
+the installed client's permissions and fixture activation before any adapter changes.
+Retain native entries wherever equivalence is unproven. Claude Code follows in
+a separate milestone. Reliable context telemetry unavailable. No live backup,
+running test service or migration in progress.
 
 ## Verified environment at preparation
 

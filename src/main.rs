@@ -16,7 +16,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    Serve,
+    Serve {
+        #[arg(long)]
+        codex_config: Option<PathBuf>,
+    },
     Check,
     Status,
     Auth {
@@ -137,9 +140,12 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{}", serde_json::to_string(&result.structured_content)?);
         }
-        Command::Serve => {
-            let gateway = Gateway::load(path)?;
-            let service = gateway.clone().serve(rmcp::transport::stdio()).await?;
+        Command::Serve { codex_config } => {
+            let gateway = Gateway::load_with_codex(path, codex_config)?;
+            let service = gateway
+                .clone()
+                .serve(rmcp::transport::stdio_pipes())
+                .await?;
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::select! {

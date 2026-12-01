@@ -1,10 +1,7 @@
-use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
-};
+use axum::{Router, http::StatusCode, routing::post};
+#[path = "fixtures/http.rs"]
+mod http_fixture;
+use http_fixture::{Counts, endpoint};
 use mcp_gateway::{config::Config, gateway::Gateway};
 use serde_json::{Value, json};
 use std::sync::{
@@ -12,52 +9,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tokio_util::sync::CancellationToken;
-
-#[derive(Default)]
-struct Counts {
-    requests: AtomicUsize,
-    calls: AtomicUsize,
-    inits: AtomicUsize,
-    auth: AtomicUsize,
-}
-async fn endpoint(
-    State(c): State<Arc<Counts>>,
-    headers: HeaderMap,
-    Json(p): Json<Value>,
-) -> Response {
-    c.requests.fetch_add(1, Ordering::SeqCst);
-    if headers.get("x-fixture-auth").and_then(|h| h.to_str().ok())
-        == std::env::var("PATH").ok().as_deref()
-    {
-        c.auth.fetch_add(1, Ordering::SeqCst);
-    }
-    let result = match p["method"].as_str().unwrap_or("") {
-        "initialize" => {
-            c.inits.fetch_add(1, Ordering::SeqCst);
-            json!({"protocolVersion":p["params"]["protocolVersion"],"capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"fixture","version":"1"}})
-        }
-        "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
-        "tools/call" => {
-            c.calls.fetch_add(1, Ordering::SeqCst);
-            if p["params"]["name"] == "expire" {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            if p["params"]["name"] == "protocol_error" {
-                return Json(json!({"jsonrpc":"2.0","id":p["id"],"error":{"code":-32602,"message":"fixture bad target","data":{"fixture":true}}})).into_response();
-            }
-            json!({"content":[{"type":"text","text":"echo"}],"structuredContent":{"echo":p["params"]["arguments"]}})
-        }
-        "resources/read" => {
-            json!({"contents":[{"uri":p["params"]["uri"],"mimeType":"text/plain","text":"fixture resource"}]})
-        }
-        "prompts/get" => {
-            json!({"description":"fixture prompt","messages":[{"role":"user","content":{"type":"text","text":"fixture prompt text"}}]})
-        }
-        _ if p.get("id").is_none() => return StatusCode::ACCEPTED.into_response(),
-        _ => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    Json(json!({"jsonrpc":"2.0","id":p["id"],"result":result})).into_response()
-}
 
 async fn execute(
     g: &Gateway,
@@ -75,7 +26,10 @@ async fn execute(
 
 #[tokio::test]
 async fn http_cold_auth_reuse_operations_and_expiration_non_replay() -> anyhow::Result<()> {
-    let counts = Arc::new(Counts::default());
+    let counts = Arc::new(Counts {
+        expected_header: std::env::var("PATH")?,
+        ..Counts::default()
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let app = Router::new()
@@ -219,6 +173,132 @@ async fn http_redirects_do_not_forward_headers() -> anyhow::Result<()> {
     );
     assert_eq!(redirects.load(Ordering::SeqCst), 0);
     g.shutdown().await;
+    task.abort();
+    let _ = task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_cli_login_denial_logout_and_relogin() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use axum::{Json, routing::get};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let resource = format!("{origin}/mcp");
+    let metadata = json!({"issuer":origin,"authorization_endpoint":format!("{origin}/authorize"),"token_endpoint":format!("{origin}/token"),"response_types_supported":["code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"]});
+    let protected = json!({"resource":resource,"authorization_servers":[origin]});
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || async { Json(protected) }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || async { Json(metadata) }),
+        )
+        .route(
+            "/token",
+            post(|| async {
+                Json(json!({"access_token":"test-token","token_type":"Bearer","expires_in":3600}))
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await });
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("gateway.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "version=1\n[servers.remote]\ndescription='test'\ntransport='streamable_http'\nurl='{resource}'\noauth={{client_id='test-client'}}\n"
+        ),
+    )?;
+    let command = |action: &str| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp-gateway"));
+        cmd.env("XDG_STATE_HOME", dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["auth", action, "remote"])
+            .kill_on_drop(true);
+        cmd
+    };
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        for allow in [false, true, true] {
+            let mut login = command("login").stderr(Stdio::piped()).spawn()?;
+            let mut lines = BufReader::new(login.stderr.take().context("stderr")?).lines();
+            let authorize = loop {
+                let line = lines.next_line().await?.context("missing login URL")?;
+                if let Ok(url) = reqwest::Url::parse(&line) {
+                    break url;
+                }
+            };
+            let params: std::collections::HashMap<_, _> =
+                authorize.query_pairs().into_owned().collect();
+            let mut redirect = reqwest::Url::parse(&params["redirect_uri"])?;
+            redirect
+                .query_pairs_mut()
+                .append_pair("state", &params["state"])
+                .append_pair("iss", &origin);
+            if allow {
+                redirect
+                    .query_pairs_mut()
+                    .append_pair("code", "fixture-code");
+            } else {
+                redirect
+                    .query_pairs_mut()
+                    .append_pair("error", "access_denied");
+            }
+            reqwest::get(redirect).await?;
+            assert_eq!(login.wait().await?.success(), allow);
+            if allow {
+                assert!(command("logout").output().await?.status.success());
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    outcome?
+}
+
+#[tokio::test]
+async fn bad_http_responses_and_connection_timeouts_fail_activation() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new()
+        .route("/invalid", post(|| async { "invalid MCP response" }))
+        .route(
+            "/wait",
+            post(|| async { std::future::pending::<String>().await }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await });
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("gateway.toml");
+    for url in [
+        format!("http://{address}/invalid"),
+        format!("https://{address}/invalid"),
+        format!("http://{address}/wait"),
+    ] {
+        std::fs::write(
+            &path,
+            format!(
+                "version=1\n[servers.http]\ndescription='fixture'\ntransport='streamable_http'\nurl='{url}'\nconnect_timeout_ms=200\n"
+            ),
+        )?;
+        let gateway = Gateway::load(path.clone())?;
+        assert!(
+            gateway
+                .execute(
+                    "describe",
+                    json!({"server":"http"}),
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+        gateway.shutdown().await;
+    }
     task.abort();
     let _ = task.await;
     Ok(())

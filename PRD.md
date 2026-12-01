@@ -91,3 +91,55 @@ Sources, reviewed 2026-12-01:
 - [Long-running executable plans; archived recipe](https://developers.openai.com/cookbook/articles/codex_exec_plans)
 
 Implementation recheck: installed Codex reports mcp_lazy_stdio_startup stable and enabled. Current [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp) describes lazy startup with a usable cached tool list. Measurements against eager SDK clients alone cannot establish savings over native Codex.
+
+Codex setup also enables same-session discovery of compatible new local Codex
+registrations, including additions via `codex mcp add`. Search by registration
+name. Automatic entries can be described and require an explicit gateway
+configuration with exact permissions for action execution.
+
+## Install and use with Linux Codex
+
+From the checkout with Rust 1.92 or later:
+
+    cargo install --locked --path . --bin mcp-gateway
+
+Put the Cargo bin directory on PATH. Create the gateway config at
+`$XDG_CONFIG_HOME/mcp-gateway/config.toml` (default
+`~/.config/mcp-gateway/config.toml`). A new file containing just `version = 1`
+enables discovery-only use after registration. To authorize an action, declare a
+server and its exact operation and name. For example, replace the executable
+path below with the absolute path to your trusted MCP server:
+
+    version = 1
+
+    [servers.notes]
+    description = "Search local notes"
+    transport = "stdio"
+    command = "/absolute/path/to/notes-mcp"
+    policies = [{ operation = "tool", name = "find_note", permission = "allow" }]
+
+Register the gateway once and save the backup ID printed by apply:
+
+    mcp-gateway check
+    mcp-gateway setup codex --dry-run
+    mcp-gateway setup codex --apply
+    codex mcp get gateway
+
+Open a new Codex session. Ask it to search the gateway for the server name, then
+describe the selected tool. Codex launches the stdio gateway and prompts on
+model-dispatched gateway calls. Direct app-server RPC has different approval
+behavior, so approval-required upstream targets remain blocked.
+
+After `codex mcp add` writes a compatible local registration, gateway search
+in the same thread finds it by name. The gateway reads the source path stored by
+setup. Automatic entries accept stdio command/args/cwd or a Streamable HTTP URL.
+Disabled entries, credentials, plugin entries, and registrations with additional
+settings require native handling. Automatic discovery keeps the native registration
+enabled, so Codex can also launch that server independently of the gateway.
+An explicit gateway entry takes precedence for its ID. To undo registration:
+
+    mcp-gateway setup codex --rollback BACKUP_ID
+
+Restart Codex to use the restored registration set. Rollback preserves later
+unrelated edits. An older gateway registration with different launch arguments
+can be replaced by rolling back its own backup first, then applying current setup.

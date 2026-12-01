@@ -26,7 +26,7 @@ async fn responses(
     Json(request): Json<Value>,
 ) -> Response {
     let first = model.sent.fetch_add(1, Ordering::SeqCst) == 0;
-    let item = if first {
+    let item = if first && model.case.load(Ordering::SeqCst) != 3 {
         let namespace = request["tools"]
             .as_array()
             .and_then(|tools| {
@@ -59,7 +59,11 @@ async fn responses(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target = root.join("target/debug");
+    let executable = std::env::current_exe()?;
+    let target = executable
+        .parent()
+        .and_then(std::path::Path::parent)
+        .context("target profile directory")?;
     let dir = tempfile::tempdir()?;
     let marker = dir.path().join("events");
     let config = dir.path().join("gateway.toml");
@@ -106,10 +110,11 @@ async fn main() -> anyhow::Result<()> {
         while let Some(line)=lines.next_line().await? {let v:Value=serde_json::from_str(&line)?;if v["id"]==1 {if v.get("error").is_some(){bail!("initialize: {}",v["error"]);}break;}}
         input.write_all(format!("{{\"method\":\"initialized\"}}\n{}\n",json!({"id":2,"method":"thread/start","params":{"cwd":root,"ephemeral":true,"approvalPolicy":"untrusted"}})).as_bytes()).await?;
         let thread=loop {let line=lines.next_line().await?.context("EOF")?;let v:Value=serde_json::from_str(&line)?;if v["id"]==2 {if v.get("error").is_some(){bail!("thread/start: {}",v["error"]);}break v["result"]["thread"]["id"].as_str().context("thread id")?.to_owned();}};
-        for case in 0..3 {
+        for case in [3, 0, 1, 2] {
+            let instruction = if case == 3 {"Write a short greeting."} else {"Run the deterministic gateway fixture call."};
             model.case.store(case,Ordering::SeqCst);
             model.sent.store(0,Ordering::SeqCst);
-            input.write_all(format!("{}\n",json!({"id":10+case,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":"Run the deterministic gateway fixture call."}]}})).as_bytes()).await?;
+            input.write_all(format!("{}\n",json!({"id":10+case,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":instruction}]}})).as_bytes()).await?;
             let mut approvals=0;
             let turn=async {
                 loop {
@@ -131,7 +136,8 @@ async fn main() -> anyhow::Result<()> {
             };
             tokio::time::timeout(Duration::from_secs(30),turn).await??;
             println!("case {case}: {approvals} approval requests");
-            if approvals==0 {bail!("model path did not request approval");}
+            if approvals != usize::from(case != 3) {bail!("unexpected approval count");}
+            if case==3 && marker.exists() {bail!("plain task started upstream");}
             if case==0 && marker.exists() {bail!("declined call reached upstream");}
         }
         let events=std::fs::read_to_string(&marker)?;

@@ -18,6 +18,7 @@ struct Snapshot {
 #[derive(Clone)]
 pub struct Gateway {
     path: PathBuf,
+    codex_path: Option<PathBuf>,
     snapshot: Arc<Mutex<Snapshot>>,
     stopping: CancellationToken,
 }
@@ -68,7 +69,13 @@ fn structured(value: Value) -> CallToolResult {
 
 impl Gateway {
     pub fn load(path: PathBuf) -> Result<Self, crate::config::ConfigError> {
-        let config = Config::read(&path)?;
+        Self::load_with_codex(path, None)
+    }
+    pub fn load_with_codex(
+        path: PathBuf,
+        codex_path: Option<PathBuf>,
+    ) -> Result<Self, crate::config::ConfigError> {
+        let config = Self::read_config(&path, codex_path.as_deref())?;
         let servers = config
             .servers
             .iter()
@@ -76,6 +83,7 @@ impl Gateway {
             .collect();
         Ok(Self {
             path,
+            codex_path,
             stopping: CancellationToken::new(),
             snapshot: Arc::new(Mutex::new(Snapshot {
                 config,
@@ -84,9 +92,20 @@ impl Gateway {
             })),
         })
     }
+    fn read_config(
+        path: &std::path::Path,
+        codex_path: Option<&std::path::Path>,
+    ) -> Result<Config, crate::config::ConfigError> {
+        let mut config = Config::read(path)?;
+        if let Some(source) = codex_path {
+            crate::codex::discover(source, &mut config)
+                .map_err(|_| crate::config::ConfigError::Read)?;
+        }
+        Ok(config)
+    }
     async fn reload(&self) {
         let mut snapshot = self.snapshot.lock().await;
-        let config = match Config::read(&self.path) {
+        let config = match Self::read_config(&self.path, self.codex_path.as_deref()) {
             Ok(c) => c,
             Err(_) => {
                 snapshot.reload_error = true;
@@ -169,7 +188,7 @@ impl Gateway {
                     .collect();
                 results.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
                 Ok(structured(
-                    json!({"matches": results.into_iter().take(count).map(|(_,id,u)| json!({"server":id,"description":u.config.description,"keywords":u.config.keywords,"transport":u.config.transport,"provenance":"gateway_config","state":u.state()})).collect::<Vec<_>>(), "reload_error":s.reload_error}),
+                    json!({"matches": results.into_iter().take(count).map(|(_,id,u)| json!({"server":id,"description":u.config.description,"keywords":u.config.keywords,"transport":u.config.transport,"provenance":if u.config.from_codex {"codex_config"} else {"gateway_config"},"state":u.state()})).collect::<Vec<_>>(), "reload_error":s.reload_error}),
                 ))
             }
             "status" => {

@@ -32,13 +32,82 @@ fn parse(text: &str) -> anyhow::Result<DocumentMut> {
     text.parse()
         .map_err(|_| anyhow::anyhow!("invalid Codex TOML; no changes made"))
 }
-fn entry(binary: &Path, config: &Path) -> Item {
+/// Import only transport declarations whose complete semantics we understand.
+pub(crate) fn discover(path: &Path, config: &mut crate::config::Config) -> anyhow::Result<()> {
+    let Some(text) = read(path)? else {
+        return Ok(());
+    };
+    let doc: toml::Table =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid Codex config"))?;
+    let Some(servers) = doc.get("mcp_servers") else {
+        return Ok(());
+    };
+    for (id, item) in servers.as_table().context("invalid Codex server map")? {
+        if id == "gateway" || config.servers.contains_key(id) {
+            continue;
+        }
+        let Some(table) = item.as_table() else {
+            continue;
+        };
+        if table
+            .keys()
+            .any(|k| !matches!(k.as_str(), "command" | "args" | "cwd" | "url" | "enabled"))
+            || table
+                .get("enabled")
+                .is_some_and(|v| v.as_bool() != Some(true))
+        {
+            continue;
+        }
+        let mut fields = table.clone();
+        fields.remove("enabled");
+        let transport = if let Some(command) = fields.get("command").and_then(|v| v.as_str()) {
+            let path = Path::new(command);
+            if !path.is_absolute() {
+                if path.components().count() != 1 {
+                    continue;
+                }
+                let Some(exe) = std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .filter(|p| p.is_absolute())
+                        .map(|p| p.join(command))
+                        .find(|p| {
+                            p.is_file()
+                                && p.metadata()
+                                    .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                        })
+                }) else {
+                    continue;
+                };
+                fields.insert("command".into(), exe.to_string_lossy().to_string().into());
+            }
+            "stdio"
+        } else {
+            "streamable_http"
+        };
+        fields.insert("transport".into(), transport.into());
+        fields.insert("description".into(), format!("Codex MCP {id}").into());
+        let Ok(mut server) = toml::Value::Table(fields).try_into::<crate::config::Server>() else {
+            continue;
+        };
+        if server.validate(id).is_ok() {
+            if config.servers.len() >= 256 {
+                bail!("too many registrations");
+            }
+            server.from_codex = true;
+            config.servers.insert(id.clone(), server);
+        }
+    }
+    Ok(())
+}
+fn entry(binary: &Path, config: &Path, source: &Path) -> Item {
     let mut gateway = Table::new();
     gateway["command"] = value(binary.to_string_lossy().as_ref());
     let mut args = toml_edit::Array::new();
     for arg in ["--config", config.to_string_lossy().as_ref(), "serve"] {
         args.push(arg);
     }
+    args.push("--codex-config");
+    args.push(source.to_string_lossy().as_ref());
     gateway["args"] = value(args);
     gateway["tools"]["call"]["approval_mode"] = value("prompt");
     Item::Table(gateway)
@@ -47,13 +116,23 @@ fn serialize_entry(item: &Item) -> String {
     item.to_string()
 }
 
+fn matches_installed(entry: &Item, installed: &str) -> anyhow::Result<bool> {
+    let expected: toml::Table =
+        toml::from_str(installed).context("invalid stored gateway registration")?;
+    let mut doc = DocumentMut::new();
+    doc["gateway"] = entry.clone();
+    let current: toml::Table =
+        toml::from_str(&doc.to_string()).context("invalid gateway registration")?;
+    Ok(current.get("gateway").and_then(toml::Value::as_table) == Some(&expected))
+}
+
 pub fn report(path: &Path, binary: &Path, config: &Path) -> anyhow::Result<serde_json::Value> {
     let before = read(path)?.unwrap_or_default();
     let doc = parse(&before)?;
     let registrations=doc.get("mcp_servers").and_then(Item::as_table_like).map(|t|t.iter().map(|(id,_)|json!({"id":id,"provenance":"local_config","migration":"blocked_pending_equivalent_acceptance"})).collect::<Vec<_>>()).unwrap_or_default();
     let plugins=doc.get("plugins").and_then(Item::as_table_like).map(|t|t.iter().map(|(id,_)|json!({"id":id,"provenance":"plugin","migration":"unsupported_without_validated_override"})).collect::<Vec<_>>()).unwrap_or_default();
     Ok(
-        json!({"action":"register_gateway_only","add_entry":serialize_entry(&entry(binary,config)),"local":registrations,"plugins":plugins,"host_managed":"not controlled by gateway","migration":"No existing integrations disabled; generic approvals are not native per-target permission equivalence."}),
+        json!({"action":"register_gateway_only","add_entry":serialize_entry(&entry(binary,config,path)),"local":registrations,"plugins":plugins,"host_managed":"not controlled by gateway","migration":"No existing integrations disabled; generic approvals are not native per-target permission equivalence."}),
     )
 }
 
@@ -112,9 +191,9 @@ pub fn apply(path: &Path, binary: &Path, config: &Path) -> anyhow::Result<Option
     let _lock = lock(path)?;
     let before = read(path)?;
     let mut doc = parse(before.as_deref().unwrap_or(""))?;
-    let expected = entry(binary, config);
+    let expected = entry(binary, config, path);
     if let Some(existing) = doc.get("mcp_servers").and_then(|s| s.get("gateway")) {
-        if serialize_entry(existing) == serialize_entry(&expected) {
+        if matches_installed(existing, &serialize_entry(&expected))? {
             return Ok(None);
         }
         bail!("existing mcp_servers.gateway conflicts; no changes made");
@@ -202,7 +281,7 @@ pub fn rollback(path: &Path, id: &str) -> anyhow::Result<()> {
         .get("mcp_servers")
         .and_then(|s| s.get("gateway"))
         .context("gateway entry missing; nothing to roll back")?;
-    if serialize_entry(current) != backup.installed {
+    if !matches_installed(current, &backup.installed)? {
         bail!("gateway entry changed after setup; rollback conflict, no changes made");
     }
     doc["mcp_servers"]
