@@ -1,0 +1,10 @@
+/target/
+/.local/
+/.env
+/.env.*
+!/.env.example
+**/mcp-gateway-backups/
+**/mcp-gateway.setup.lock
+/config.toml
+/catalog.json
+*.log
